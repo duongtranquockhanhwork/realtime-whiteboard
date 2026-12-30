@@ -61,6 +61,12 @@ export class Person {
     }, [x, y]);
 }
 
+/**
+ * What the page tried to load against its own rules. Not counted: with tracing on, Playwright reads every picture once
+ * more by its blob: address, which the rules allow for pictures only.
+ */
+const isViolation = (text: string) => /Content Security Policy/.test(text) && !text.startsWith("Connecting to 'blob:");
+
 interface JoinOptions extends BrowserContextOptions {
   name?: string;
   /** Comes back in the browser of somebody who was here before. */
@@ -82,7 +88,7 @@ export const test = base.extend<Fixtures>({
       await context.addInitScript((value) => localStorage.setItem("phan.profile", JSON.stringify({ name: value, color: 0 })), name);
       const page = await context.newPage();
       page.on("pageerror", (error) => problems.push(`uncaught: ${error.message}`));
-      page.on("console", (message) => /Content Security Policy/.test(message.text()) && problems.push(message.text()));
+      page.on("console", (message) => isViolation(message.text()) && problems.push(message.text()));
       await page.goto(path);
       const person = new Person(page, context);
       if (path.includes("/b/")) await person.isSaved();
