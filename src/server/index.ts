@@ -1,3 +1,4 @@
+import { networkInterfaces } from "node:os";
 import { resolve } from "node:path";
 import { startServer } from "./app";
 
@@ -10,6 +11,12 @@ const server = await startServer({
   allowedOrigins: env.ALLOWED_ORIGINS?.split(",").map((origin) => origin.trim()),
 });
 console.log(`Listening on http://localhost:${server.port}`);
+if (!env.HOST) {
+  // What to type on a phone or another computer in the same network.
+  for (const { family, internal, address } of Object.values(networkInterfaces()).flatMap((each) => each ?? [])) {
+    if (family === "IPv4" && !internal) console.log(`             http://${address}:${server.port}`);
+  }
+}
 
 let stopping = false;
 async function stop() {

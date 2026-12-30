@@ -1,5 +1,5 @@
 import type { Board } from "./board";
-import type { Color, NewElement } from "./types";
+import type { Anchor, Color, NewElement } from "./types";
 
 /** A filled-in board, so that a first visitor has something to move around. */
 export function fillWithSample(board: Board) {
@@ -10,8 +10,10 @@ export function fillWithSample(board: Board) {
     add({ type: "sticky", x, y, w: 164, h: 148, color, text: value });
   const box = (type: "rect" | "diamond" | "ellipse", x: number, y: number, w: number, h: number, color: Color, value: string) =>
     add({ type, x, y, w, h, color, fill: "tint", size: 4, text: value });
-  const arrow = (x: number, y: number, w: number, h: number, color: Color = "ink") =>
-    add({ type: "arrow", x, y, w, h, color, size: 4 });
+  const middle = (id: string): Anchor => ({ id, x: 0.5, y: 0.5 });
+  /** The coordinates only matter if one of the two is deleted by somebody whose copy does not have the arrow yet. */
+  const arrow = (from: string, to: string, x: number, y: number, w: number, h: number, value = "") =>
+    add({ type: "arrow", x, y, w, h, from: middle(from), to: middle(to), size: 4, text: value });
 
   board.checkpoint();
   board.transact(() => {
@@ -27,19 +29,17 @@ export function fillWithSample(board: Board) {
     note(90, 488, "red", "Too many taps to open a book");
 
     text(460, 112, "How opening a book works", 28, "blue");
-    box("ellipse", 460, 170, 170, 84, "green", "Tap a cover");
-    arrow(636, 212, 64, 0);
-    box("diamond", 706, 142, 190, 140, "amber", "On the device?");
-    arrow(902, 212, 68, 0);
-    text(914, 176, "yes", 22);
-    box("rect", 976, 170, 180, 84, "blue", "Open last page");
-    arrow(801, 288, 0, 72);
-    text(814, 304, "no", 22);
-    box("rect", 711, 366, 180, 84, "violet", "Download chapter");
-    arrow(897, 402, 166, -140);
+    const tap = box("ellipse", 460, 170, 170, 84, "green", "Tap a cover");
+    const check = box("diamond", 706, 142, 190, 140, "amber", "On the device?");
+    const open = box("rect", 996, 170, 180, 84, "blue", "Open last page");
+    const download = box("rect", 711, 386, 180, 84, "violet", "Download chapter");
+    arrow(tap, check, 636, 212, 64, 0);
+    arrow(check, open, 902, 212, 88, 0, "yes");
+    arrow(check, download, 801, 288, 0, 92, "no");
+    arrow(download, open, 860, 380, 160, -120);
 
-    text(460, 510, "Try this:", 28, "red");
-    text(460, 552, "1. Open the link in a second window\n2. Draw in both\n3. Turn the network off, keep drawing, turn it on", 24);
+    text(460, 520, "Try this:", 28, "red");
+    text(460, 562, "1. Drag a box: its arrows follow\n2. Open the link in a second window and draw in both\n3. Turn the network off, keep drawing, turn it on", 24);
   });
 }
 

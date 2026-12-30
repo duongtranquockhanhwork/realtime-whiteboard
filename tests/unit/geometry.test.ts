@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { boundsOf, dragCorner, hits, resizeWithin } from "../../src/board/geometry";
-import type { BoardElement } from "../../src/board/types";
-
-const element = (fields: Partial<BoardElement>): BoardElement => ({
-  id: "a", type: "rect", x: 0, y: 0, w: 100, h: 100, z: "a0", color: "ink", fill: "none", size: 2,
-  text: "", fontSize: 24, points: [], sx: 1, sy: 1, ...fields,
-});
+import { element } from "./helpers";
 
 describe("hits", () => {
   it("can click through the middle of an unfilled shape but not of a filled or labelled one", () => {
@@ -21,6 +16,15 @@ describe("hits", () => {
       expect(hits(element({ type, fill: "solid" }), { x: 4, y: 4 }, 2)).toBe(false);
       expect(hits(element({ type, fill: "solid" }), { x: 50, y: 50 }, 2)).toBe(true);
     }
+  });
+
+  it("finds a line by the text over its middle", () => {
+    const line = element({ type: "arrow", w: 200, h: 0 });
+    const labelled = { ...line, text: "yes", label: { w: 40, h: 30 } };
+    expect(hits(line, { x: 110, y: 12 }, 3)).toBe(false);
+    expect(hits(labelled, { x: 110, y: 12 }, 3)).toBe(true);
+    expect(hits(labelled, { x: 30, y: 12 }, 3)).toBe(false);
+    expect(boundsOf(labelled)).toEqual({ x: 0, y: -15, w: 200, h: 30 });
   });
 
   it("finds lines drawn in any direction and scaled strokes", () => {

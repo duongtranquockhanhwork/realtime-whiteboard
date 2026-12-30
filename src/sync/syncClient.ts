@@ -7,6 +7,7 @@
  */
 import { applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates, type Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
+import { PartReader, split } from "../shared/parts";
 import { decodeMessage, encodeMessage, isFatalClose, Kind, type Message } from "../shared/protocol";
 
 export type SyncStatus = "connecting" | "online" | "offline" | "rejected";
@@ -18,6 +19,8 @@ export interface SyncState {
 }
 
 export interface SyncOptions {
+  /** For view links: receives everything and sends only presence. The server would refuse changes anyway. */
+  readOnly?: boolean;
   checkpointDelayMs?: number;
   heartbeatMs?: number;
   ackTimeoutMs?: number;
@@ -26,6 +29,7 @@ export interface SyncOptions {
 }
 
 const DEFAULTS: Required<SyncOptions> = {
+  readOnly: false,
   checkpointDelayMs: 250,
   heartbeatMs: 15_000,
   ackTimeoutMs: 10_000,
@@ -38,6 +42,7 @@ export class SyncClient {
   private readonly listeners = new Set<() => void>();
   private state: SyncState = { status: "offline", saved: true };
   private socket: WebSocket | undefined;
+  private reader = new PartReader();
   private wanted = false;
   private attempts = 0;
   /** Set once we have answered the server's SyncRequest. Before that, local changes are covered by that answer. */
@@ -76,6 +81,7 @@ export class SyncClient {
     const socket = new WebSocket(this.url);
     socket.binaryType = "arraybuffer";
     this.socket = socket;
+    this.reader = new PartReader();
     socket.onopen = () => {
       this.send({ kind: Kind.SyncRequest, body: Y.encodeStateVector(this.doc) });
       // Peers dropped our presence when we disconnected and ignore a clock they have already seen: setting the
@@ -104,7 +110,10 @@ export class SyncClient {
     this.listeners.clear();
   }
 
-  private receive(data: Uint8Array) {
+  private receive(frame: Uint8Array) {
+    if (this.ackTimer) this.awaitAck(); // whatever arrives shows that the connection is alive
+    const data = this.reader.add(frame);
+    if (!data) return;
     const message = decodeMessage(data);
     switch (message.kind) {
       case Kind.SyncRequest:
@@ -116,6 +125,7 @@ export class SyncClient {
         Y.applyUpdate(this.doc, message.body, this);
         this.attempts = 0; // reset only after a full handshake, so a server that accepts and drops us is not hammered
         this.setState({ status: "online" });
+        if (this.options.readOnly) this.checkpoint(); // the server asks viewers nothing, so start the heartbeat here
         break;
       case Kind.Update:
         Y.applyUpdate(this.doc, message.body, this);
@@ -130,11 +140,13 @@ export class SyncClient {
         this.setState({ saved: this.ackedSeq === this.localSeq });
         this.scheduleCheckpoint(this.state.saved ? this.options.heartbeatMs : this.options.checkpointDelayMs);
         break;
+      case Kind.Progress:
+        break; // that it has arrived is all there is to know
     }
   }
 
   private onLocalUpdate = (update: Uint8Array, origin: unknown) => {
-    if (origin === this) return;
+    if (origin === this || this.options.readOnly) return;
     this.localSeq++;
     this.setState({ saved: false });
     if (!this.live) return;
@@ -165,7 +177,13 @@ export class SyncClient {
     this.pendingCheckpoint = Infinity;
     if (this.ackTimer) return;
     this.send({ kind: Kind.Checkpoint, seq: this.localSeq });
-    const socket = this.socket;
+    this.awaitAck();
+  }
+
+  /** Gives the connection up if nothing at all arrives for a while. */
+  private awaitAck() {
+    const { socket } = this;
+    clearTimeout(this.ackTimer);
     this.ackTimer = setTimeout(() => {
       if (!socket) return;
       socket.close();
@@ -197,7 +215,8 @@ export class SyncClient {
   }
 
   private send(message: Message) {
-    if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(encodeMessage(message));
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    for (const frame of split(encodeMessage(message))) this.socket.send(frame);
   }
 
   private setState(change: Partial<SyncState>) {

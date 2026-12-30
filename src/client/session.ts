@@ -1,14 +1,16 @@
-import { IndexeddbPersistence } from "y-indexeddb";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { Board } from "../board/board";
 import { SyncClient } from "../sync/syncClient";
+import { openLocalCopy } from "./boards";
+import { socketUrl, type BoardLink } from "./links";
 import { loadProfile } from "./profile";
 import { loadBoardFont, measureText } from "./stage/text";
 import { UiStore } from "./store";
 
 export interface Session {
-  roomId: string;
+  link: BoardLink;
+  canEdit: boolean;
   board: Board;
   sync: SyncClient;
   awareness: Awareness;
@@ -17,18 +19,18 @@ export interface Session {
 }
 
 /** Everything that lives exactly as long as one open board. */
-export function openSession(roomId: string): Session {
+export function openSession(link: BoardLink): Session {
+  const canEdit = link.key !== null;
   const doc = new Y.Doc();
-  const board = new Board(doc, { measureText });
-  const ui = new UiStore();
+  const board = new Board(doc, { measureText, readOnly: !canEdit });
+  const ui = new UiStore(canEdit ? {} : { tool: "hand" });
   const awareness = new Awareness(doc);
-  awareness.setLocalState({ profile: loadProfile(), cursor: null, selection: [] });
+  awareness.setLocalState({ profile: loadProfile(), cursor: null, selection: [], watching: !canEdit });
 
   // Two copies are kept: IndexedDB survives a closed tab without a network, the server shares with others.
   // Which one loads first does not matter, both are merged into the same document.
-  const local = new IndexeddbPersistence(`phan:${roomId}`, doc);
-  const scheme = location.protocol === "https:" ? "wss" : "ws";
-  const sync = new SyncClient(`${scheme}://${location.host}/ws/${roomId}`, doc, awareness);
+  const local = openLocalCopy(link, doc);
+  const sync = new SyncClient(socketUrl(link), doc, awareness, { readOnly: !canEdit });
 
   const events = new AbortController();
   const { signal } = events;
@@ -43,7 +45,8 @@ export function openSession(roomId: string): Session {
   void loadBoardFont().then(() => board.remeasure());
 
   return {
-    roomId,
+    link,
+    canEdit,
     board,
     sync,
     awareness,

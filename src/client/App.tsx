@@ -1,25 +1,26 @@
 import { useEffect, useState } from "react";
-import { isRoomId } from "../shared/roomId";
+import { linkPath, readLink } from "./links";
 import { BoardPage } from "./ui/BoardPage";
 import { HomePage } from "./ui/HomePage";
 
+const here = () => ({ url: location.pathname + location.search, notice: "" });
+
 export function App() {
-  const [url, setUrl] = useState(location.pathname + location.search);
+  const [{ url, notice }, setPage] = useState(here);
   useEffect(() => {
-    const sync = () => setUrl(location.pathname + location.search);
+    const sync = () => setPage(here());
     addEventListener("popstate", sync);
     return () => removeEventListener("popstate", sync);
   }, []);
 
+  /** Goes to another page of the app and, if there is something to say, says it there. */
+  const navigate = (path: string, message = "") => {
+    history.pushState(null, "", path);
+    setPage({ url: path, notice: message });
+  };
+
   const { pathname, searchParams } = new URL(url, location.origin);
-  const roomId = /^\/b\/([^/]+)$/.exec(pathname)?.[1];
-  if (roomId && isRoomId(roomId)) return <BoardPage roomId={roomId} sample={searchParams.has("sample")} />;
-  return (
-    <HomePage
-      navigate={(path) => {
-        history.pushState(null, "", path);
-        setUrl(path);
-      }}
-    />
-  );
+  const link = readLink(pathname);
+  if (!link) return <HomePage navigate={navigate} brokenLink={pathname !== "/"} />;
+  return <BoardPage key={linkPath(link)} link={link} sample={searchParams.has("sample")} notice={notice} navigate={navigate} />;
 }

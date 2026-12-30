@@ -1,4 +1,4 @@
-import type { BoardElement } from "../../board/types";
+import { isLinear, type BoardElement } from "../../board/types";
 
 export const BOARD_FONT = '"Patrick Hand", "Segoe Print", cursive';
 export const LINE_HEIGHT = 1.25;
@@ -67,22 +67,33 @@ export interface LabelLayout {
 
 let layouts = new WeakMap<BoardElement, LabelLayout>();
 
-/** Label of a sticky note or shape: the largest size at which all of it fits. */
 export function layoutLabel(el: BoardElement): LabelLayout {
-  let layout = layouts.get(el);
-  if (!layout) {
-    // The largest upright rectangle inside an ellipse is 71% as wide, inside a diamond 50%, plus a little slack.
-    const share = el.type === "ellipse" ? 0.75 : el.type === "diamond" ? 0.64 : 1;
-    const w = Math.max(10, el.w * share - (share === 1 ? 2 * LABEL_PADDING : 0));
-    const h = Math.max(10, el.h * share - (share === 1 ? 2 * LABEL_PADDING : 0));
-    const box = { x: (el.w - w) / 2, y: (el.h - h) / 2, w, h };
-    for (const fontSize of LABEL_SIZES) {
-      const lines = wrapText(el.text, w, (text) => widthOf(text, fontSize));
-      layout = { lines, fontSize, box };
-      const longestWord = Math.max(0, ...el.text.split(/\s+/).map((word) => widthOf(word, fontSize)));
-      if (lines.length * fontSize * LINE_HEIGHT <= h && longestWord <= w) break;
-    }
-    layouts.set(el, layout!);
+  const known = layouts.get(el);
+  if (known) return known;
+  const layout = isLinear(el.type) ? layoutOverLine(el) : layoutInside(el);
+  layouts.set(el, layout);
+  return layout;
+}
+
+/** Over the middle of a line, always in the same size. */
+function layoutOverLine(el: BoardElement): LabelLayout {
+  const { w, h } = el.label ?? measureText("", el.fontSize);
+  return { lines: el.text.split("\n"), fontSize: el.fontSize, box: { x: (el.w - w) / 2, y: (el.h - h) / 2, w, h } };
+}
+
+/** Inside a sticky note or shape, in the largest size at which all of it fits. */
+function layoutInside(el: BoardElement): LabelLayout {
+  // The largest upright rectangle inside an ellipse is 71% as wide, inside a diamond 50%, plus a little slack.
+  const share = el.type === "ellipse" ? 0.75 : el.type === "diamond" ? 0.64 : 1;
+  const w = Math.max(10, el.w * share - (share === 1 ? 2 * LABEL_PADDING : 0));
+  const h = Math.max(10, el.h * share - (share === 1 ? 2 * LABEL_PADDING : 0));
+  const box = { x: (el.w - w) / 2, y: (el.h - h) / 2, w, h };
+  let layout: LabelLayout | undefined;
+  for (const fontSize of LABEL_SIZES) {
+    const lines = wrapText(el.text, w, (text) => widthOf(text, fontSize));
+    layout = { lines, fontSize, box };
+    const longestWord = Math.max(0, ...el.text.split(/\s+/).map((word) => widthOf(word, fontSize)));
+    if (lines.length * fontSize * LINE_HEIGHT <= h && longestWord <= w) break;
   }
   return layout!;
 }

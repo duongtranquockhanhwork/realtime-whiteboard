@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { TextBinding } from "../../board/textBinding";
+import { hasFill, isLinear } from "../../board/types";
 import type { Session } from "../session";
 import { paletteFor } from "../stage/palette";
 import type { Stage } from "../stage/stage";
@@ -25,20 +26,23 @@ function Editor({ id, stage, session: { board, ui } }: { id: string; stage: Stag
       if (!node || !el) return;
       const palette = paletteFor(isDark());
       const free = el.type === "text";
+      const wraps = !free && !isLinear(el.type);
       const layout = free ? null : layoutLabel(el);
       const fontSize = layout?.fontSize ?? el.fontSize;
       const height = layout ? layout.lines.length * fontSize * LINE_HEIGHT : el.h;
-      const x = el.x + (layout?.box.x ?? 0);
+      const spare = wraps ? 0 : fontSize; // room for the next letter, which is typed before the text is measured again
+      const x = el.x + (layout ? layout.box.x - spare / 2 : 0);
       const y = el.y + (layout ? layout.box.y + Math.max(0, (layout.box.h - height) / 2) : 0);
       const at = stage.toScreen({ x, y });
       Object.assign(node.style, {
         transform: `translate(${at.x}px, ${at.y}px) scale(${stage.view.zoom})`,
-        width: `${layout?.box.w ?? el.w + fontSize}px`,
+        width: `${(layout?.box.w ?? el.w) + spare}px`,
         height: `${height}px`,
         fontSize: `${fontSize}px`,
         textAlign: free ? "left" : "center",
-        whiteSpace: free ? "pre" : "pre-wrap",
-        color: el.type === "sticky" ? palette.paperInk : el.fill === "solid" && !free ? palette.board : palette.ink[el.color],
+        whiteSpace: wraps ? "pre-wrap" : "pre",
+        color:
+          el.type === "sticky" ? palette.paperInk : hasFill(el.type) && el.fill === "solid" ? palette.board : palette.ink[el.color],
       });
     };
     place();

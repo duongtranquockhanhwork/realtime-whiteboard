@@ -1,12 +1,14 @@
 /**
  * Wire protocol. Every WebSocket frame is binary: one kind byte, then a payload.
  *
- *   SyncRequest  state vector   "this is what I have, send me the rest"
+ *   SyncRequest  state vector   "this is what I have, send me the rest" (the server never asks a viewer)
  *   SyncReply    Yjs update     the answer to a SyncRequest
  *   Update       Yjs update     one live change
  *   Awareness    awareness diff cursors, names, selections (never stored)
  *   Checkpoint   varuint        "tell me when everything I sent before this is on disk"
  *   Ack          varuint        the server's answer to a Checkpoint
+ *   Part         bytes          a piece of one of the above that is too big for one frame, see parts.ts
+ *   Progress     varuint        the server's answer to a Part: how many bytes of the message it has so far
  */
 import * as decoding from "lib0/decoding";
 import * as encoding from "lib0/encoding";
@@ -18,22 +20,32 @@ export const Kind = {
   Awareness: 3,
   Checkpoint: 4,
   Ack: 5,
+  Part: 6,
+  Progress: 7,
 } as const;
+
+/** Boards are refused beyond this size, so that nobody can fill the server's disk with one. */
+export const MAX_BOARD_BYTES = 20 * 1024 * 1024;
 
 export type Message =
   | { kind: typeof Kind.SyncRequest | typeof Kind.SyncReply | typeof Kind.Update | typeof Kind.Awareness; body: Uint8Array }
-  | { kind: typeof Kind.Checkpoint | typeof Kind.Ack; seq: number };
+  | { kind: typeof Kind.Checkpoint | typeof Kind.Ack | typeof Kind.Progress; seq: number };
 
 /** Close codes the client must not retry after: trying again would fail the same way. */
 export const CloseCode = {
   BadMessage: 4400,
+  /** Somebody with a view link tried to change the board. */
+  ViewOnly: 4403,
   RoomFull: 4413,
   /** Retryable: the client was too fast or too slow and should back off. */
   RateLimited: 4429,
   TooSlow: 4408,
+  /** Retryable: an update built on something the server has never seen. A new handshake sends what is missing. */
+  Gap: 4409,
 } as const;
 
-export const isFatalClose = (code: number) => code === CloseCode.BadMessage || code === CloseCode.RoomFull;
+export const isFatalClose = (code: number) =>
+  code === CloseCode.BadMessage || code === CloseCode.ViewOnly || code === CloseCode.RoomFull;
 
 export function encodeMessage(message: Message): Uint8Array<ArrayBuffer> {
   const encoder = encoding.createEncoder();
@@ -57,6 +69,7 @@ export function decodeMessage(data: Uint8Array): Message {
       break;
     case Kind.Checkpoint:
     case Kind.Ack:
+    case Kind.Progress:
       message = { kind, seq: decoding.readVarUint(decoder) };
       break;
     default:

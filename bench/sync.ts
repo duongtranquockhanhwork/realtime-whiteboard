@@ -7,10 +7,10 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { cpus, tmpdir } from "node:os";
-import { join } from "node:path";
 import { Awareness } from "y-protocols/awareness";
 import * as Y from "yjs";
 import { Board } from "../src/board/board";
+import { createKey, roomIdOf } from "../src/shared/roomId";
 import { SyncClient } from "../src/sync/syncClient";
 
 const PORT = 8798;
@@ -19,16 +19,16 @@ const RATE = 60;
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const percentile = (sorted: number[], p: number) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * p))]!;
 
-const dataDir = await mkdtemp(join(tmpdir(), "bench-"));
+const dataDir = await mkdtemp(`${tmpdir()}/bench-`);
 const server = spawn(process.execPath, ["--import", "tsx", "src/server/index.ts"], {
   env: { ...process.env, PORT: String(PORT), DATA_DIR: dataDir, STATIC_DIR: "none" },
   stdio: ["ignore", "ignore", "inherit"],
 });
 
-async function joinRoom(room: string) {
+async function join(key: string) {
   const doc = new Y.Doc();
   const awareness = new Awareness(doc);
-  const sync = new SyncClient(`ws://localhost:${PORT}/ws/${room}`, doc, awareness, { baseBackoffMs: 100 });
+  const sync = new SyncClient(`ws://localhost:${PORT}/ws/${key}`, doc, awareness, { baseBackoffMs: 100 });
   const board = new Board(doc);
   const started = performance.now();
   sync.connect();
@@ -38,7 +38,8 @@ async function joinRoom(room: string) {
 
 /** One person drags a shape at 60 changes a second. How long until each of the others has the new position? */
 async function latency(people: number) {
-  const clients = await Promise.all(Array.from({ length: people }, () => joinRoom(`latency-${people}`)));
+  const key = createKey();
+  const clients = await Promise.all(Array.from({ length: people }, () => join(key)));
   const [writer, ...readers] = clients;
   const id = writer!.board.add({ type: "rect", x: 0, y: 0, w: 100, h: 100 });
   await wait(300);
@@ -71,7 +72,8 @@ async function latency(people: number) {
 }
 
 async function bigBoard(elements: number) {
-  const author = await joinRoom("big-board");
+  const key = createKey();
+  const author = await join(key);
   for (let i = 0; i < elements; i += 100) {
     author.board.transact(() => {
       for (let j = 0; j < 100; j++) author.board.add({ type: "sticky", x: (i + j) * 10, y: j * 10, w: 160, h: 140, text: `Note number ${i + j}` });
@@ -79,8 +81,8 @@ async function bigBoard(elements: number) {
     await wait(5);
   }
   while (!author.sync.getState().saved) await wait(5);
-  const { size } = await stat(join(dataDir, "big-board.ylog"));
-  const visitor = await joinRoom("big-board");
+  const { size } = await stat(`${dataDir}/${roomIdOf(key)}.ylog`);
+  const visitor = await join(key);
   const complete = visitor.board.all().length === elements;
   author.leave();
   visitor.leave();

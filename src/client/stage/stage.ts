@@ -1,25 +1,38 @@
 import type { Awareness } from "y-protocols/awareness";
 import type { Board } from "../../board/board";
-import { boundsOf, contains, grow, hits, type Corner } from "../../board/geometry";
+import { attachEnd, canAttach } from "../../board/connect";
+import { boundsOf, contains, hits, intersects } from "../../board/geometry";
 import { hasLabel, isLinear, type BoardElement, type Point, type Rect } from "../../board/types";
 import { readPeers, type Peer } from "../profile";
 import type { Session } from "../session";
 import type { UiStore } from "../store";
 import { isDark, onThemeChange } from "../theme";
+import { onBitmapReady } from "./bitmaps";
 import { drawElements } from "./draw";
 import * as gestures from "./gestures";
-import { paletteFor, type Palette } from "./palette";
+import { handlesOf, paintDots, paintOverlay } from "./overlay";
+import { paletteFor } from "./palette";
+import { Presence } from "./presence";
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 6;
 const HANDLE_REACH = 11;
-const SELECTION_GAP = 6;
-const PRESENCE_INTERVAL_MS = 40;
+const NOWHERE: Point = { x: Infinity, y: Infinity };
 
 /** Screen position = (board position - view position) * zoom. */
 export interface View extends Point {
   zoom: number;
 }
+
+const clampZoom = (zoom: number) => Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+const prefersStill = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** The view a share `k` of the way from `a` to `b`. */
+const mix = (a: View, b: View, k: number): View => ({
+  x: a.x + (b.x - a.x) * k,
+  y: a.y + (b.y - a.y) * k,
+  zoom: a.zoom + (b.zoom - a.zoom) * k,
+});
 
 /** Owns the canvas: what part of the board is visible, pointer input, and painting. */
 export class Stage {
@@ -28,11 +41,16 @@ export class Stage {
   private readonly board: Board;
   private readonly ui: UiStore;
   private readonly awareness: Awareness;
+  private readonly presence: Presence;
   private readonly cleanup = new AbortController();
   private readonly painted = new Set<() => void>();
   private gesture: gestures.Gesture | null = null;
-  private waiting: { points: Point[]; shift: boolean } | null = null;
+  private waiting: { points: Point[]; keys: gestures.Keys } | null = null;
+  /** What an arrow started here would attach to, shown before it is drawn. */
+  private hovered: string | undefined;
+  /** Every finger or button that is down. */
   private readonly pointers = new Map<number, Point>();
+  private hoverPoint: Point | null = null;
   private pinch: { distance: number; middle: Point; view: View } | null = null;
   private panFrom: { pointer: Point; view: View } | null = null;
   private spaceDown = false;
@@ -51,6 +69,7 @@ export class Stage {
   ) {
     this.ctx = canvas.getContext("2d")!;
     ({ board: this.board, ui: this.ui, awareness: this.awareness } = session);
+    this.presence = new Presence(this.awareness);
     this.peers = readPeers(this.awareness);
 
     const { signal } = this.cleanup;
@@ -60,7 +79,7 @@ export class Stage {
     listen("pointermove", this.onPointerMove);
     listen("pointerup", this.onPointerUp);
     listen("pointercancel", this.onPointerUp);
-    listen("pointerleave", () => this.publish(null));
+    listen("pointerleave", this.onPointerLeave);
     listen("dblclick", this.onDoubleClick);
     listen("wheel", this.onWheel);
     listen("contextmenu", (event) => event.preventDefault());
@@ -71,12 +90,14 @@ export class Stage {
       this.board.subscribe(this.onBoardChange),
       this.ui.subscribe(this.onUiChange),
       onThemeChange(() => this.requestPaint()),
+      onBitmapReady(() => this.requestPaint()),
       () => resize.disconnect(),
     ];
     this.awareness.on("change", this.onPresence);
     signal.addEventListener("abort", () => {
       stops.forEach((stop) => stop());
       this.awareness.off("change", this.onPresence);
+      this.presence.destroy();
       cancelAnimationFrame(this.frame);
       cancelAnimationFrame(this.animation);
     });
@@ -103,28 +124,49 @@ export class Stage {
   toBoard = (p: Point): Point => ({ x: p.x / this.view.zoom + this.view.x, y: p.y / this.view.zoom + this.view.y });
   toScreen = (p: Point): Point => ({ x: (p.x - this.view.x) * this.view.zoom, y: (p.y - this.view.y) * this.view.zoom });
 
-  get center(): Point {
-    return this.toBoard({ x: this.canvas.clientWidth / 2, y: this.canvas.clientHeight / 2 });
+  private get middle(): Point {
+    return { x: this.canvas.clientWidth / 2, y: this.canvas.clientHeight / 2 };
+  }
+
+  /** Where something pasted goes: under the mouse, or in the middle of the screen. */
+  get dropPoint(): Point {
+    return this.toBoard(this.hoverPoint ?? this.middle);
+  }
+
+  /** The part of the board that is on the screen. */
+  private get visible(): Rect {
+    const { x, y, zoom } = this.view;
+    return { x, y, w: this.canvas.clientWidth / zoom, h: this.canvas.clientHeight / zoom };
   }
 
   private setView(view: View) {
     this.view = view;
     this.ui.set({ zoom: view.zoom });
+    this.showView();
     this.requestPaint();
   }
 
-  /** Zooms so that the board position under `at` (screen) stays under it. */
-  zoomTo(zoom: number, at: Point = { x: this.canvas.clientWidth / 2, y: this.canvas.clientHeight / 2 }) {
+  /** The user takes the view into their own hands. */
+  private takeOver() {
     this.autoFit = false;
+    cancelAnimationFrame(this.animation);
+    this.ui.set({ following: null });
+    this.showView();
+  }
+
+  /** Zooms so that the board position under `at` (screen) stays under it. */
+  zoomTo(zoom: number, at: Point = this.middle) {
+    this.takeOver();
     const fixed = this.toBoard(at);
-    const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+    const next = clampZoom(zoom);
     this.setView({ x: fixed.x - at.x / next, y: fixed.y - at.y / next, zoom: next });
   }
 
+  /** All of `area`, centred, in the part of the screen that no toolbar covers. */
   private viewOn(area: Rect): View {
     const { clientWidth: width, clientHeight: height } = this.canvas;
-    const margin = { side: Math.min(56, width * 0.06), top: 88, bottom: 104 };
-    const free = { w: width - 2 * margin.side, h: height - margin.top - margin.bottom };
+    const margin = { side: Math.min(56, width * 0.06), top: 80, bottom: width < 1260 ? 128 : 92 };
+    const free = { w: width - 2 * margin.side, h: Math.max(80, height - margin.top - margin.bottom) };
     const zoom = Math.max(MIN_ZOOM, Math.min(1.25, free.w / Math.max(1, area.w), free.h / Math.max(1, area.h)));
     return {
       zoom,
@@ -133,33 +175,48 @@ export class Stage {
     };
   }
 
-  fit(animated = true) {
+  fit() {
     const area = this.board.boundsOf();
-    if (!area) return this.glideTo({ x: -this.canvas.clientWidth / 2, y: -this.canvas.clientHeight / 2, zoom: 1 });
-    if (animated) this.glideTo(this.viewOn(area));
-    else this.setView(this.viewOn(area));
-  }
-
-  lookAt(point: Point) {
-    const { zoom } = this.view;
-    this.glideTo({ x: point.x - this.canvas.clientWidth / 2 / zoom, y: point.y - this.canvas.clientHeight / 2 / zoom, zoom });
+    const { x, y } = this.middle;
+    this.glideTo(area ? this.viewOn(area) : { x: -x, y: -y, zoom: 1 });
   }
 
   private glideTo(target: View) {
-    this.autoFit = false;
-    cancelAnimationFrame(this.animation);
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return this.setView(target);
+    this.takeOver();
+    if (prefersStill()) return this.setView(target);
     const from = this.view;
     const startedAt = performance.now();
     const step = (now: number) => {
       const t = Math.min(1, Math.max(0, (now - startedAt) / 380));
-      const k = 1 - (1 - t) ** 3;
-      const mix = (a: number, b: number) => a + (b - a) * k;
-      this.setView({ x: mix(from.x, target.x), y: mix(from.y, target.y), zoom: mix(from.zoom, target.zoom) });
+      this.setView(mix(from, target, 1 - (1 - t) ** 3));
       if (t < 1) this.animation = requestAnimationFrame(step);
     };
     this.animation = requestAnimationFrame(step);
   }
+
+  /** Looks along with somebody until they leave or this user moves the view. Null stops. */
+  follow(clientId: number | null) {
+    this.takeOver();
+    this.ui.set({ following: clientId });
+    this.chase();
+  }
+
+  /** Moves a part of the way in every frame: their view arrives in steps, and this makes it one smooth movement. */
+  private chase = () => {
+    const { following } = this.ui.get();
+    if (following === null) return;
+    cancelAnimationFrame(this.animation);
+    const peer = this.peers.find(({ clientId }) => clientId === following);
+    if (!peer) return this.ui.set({ following: null });
+    if (!peer.view) return;
+    const { x, y } = this.middle;
+    const zoom = clampZoom(Math.min((2 * x) / peer.view.w, (2 * y) / peer.view.h));
+    const target = { x: peer.view.x + peer.view.w / 2 - x / zoom, y: peer.view.y + peer.view.h / 2 - y / zoom, zoom };
+    const next = mix(this.view, target, prefersStill() ? 1 : 0.22);
+    const left = Math.hypot(next.x - target.x, next.y - target.y) * zoom + Math.abs(next.zoom / zoom - 1) * 1000;
+    this.setView(left < 0.5 ? target : next);
+    if (left >= 0.5) this.animation = requestAnimationFrame(this.chase);
+  };
 
   // --- input -------------------------------------------------------------------------------------------------------
 
@@ -181,6 +238,9 @@ export class Stage {
     return this.gesture !== null;
   }
 
+  /** The board position under the mouse or finger. */
+  pointAt = (event: MouseEvent) => this.toBoard(this.position(event));
+
   private position(event: MouseEvent): Point {
     const rect = this.canvas.getBoundingClientRect();
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
@@ -190,8 +250,7 @@ export class Stage {
     event.preventDefault();
     // Clicking away has to finish typing first, and preventDefault stops the browser from moving the focus.
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-    this.autoFit = false;
-    cancelAnimationFrame(this.animation);
+    this.takeOver();
     const at = this.position(event);
     this.pointers.set(event.pointerId, at);
     this.canvas.setPointerCapture(event.pointerId);
@@ -222,8 +281,10 @@ export class Stage {
         ui.set({ selection: [] });
         return gestures.eraseGesture(board, p, tolerance);
       case "text":
-        this.startText(p);
-        return null;
+        return gestures.textGesture(() => this.startText(p));
+      case "line":
+      case "arrow":
+        return gestures.lineGesture(board, ui, p, zoom, tolerance);
       case "select":
         return this.startSelect(p, tolerance, event.shiftKey);
       default:
@@ -236,7 +297,7 @@ export class Stage {
     const { selection } = ui.get();
     const handle = this.handleAt(p);
     if (handle?.kind === "corner") return gestures.resizeGesture(board, selection, handle.box, handle.corner, p);
-    if (handle) return gestures.endpointGesture(board, handle.el, handle.end);
+    if (handle) return gestures.endpointGesture(board, handle.el, handle.end, tolerance);
 
     // A selected shape can be dragged by its empty middle, although it cannot be selected there.
     const hit = this.elementAt(p, tolerance) ?? board.getMany(selection).find((el) => !isLinear(el.type) && contains(boundsOf(el), p));
@@ -245,31 +306,50 @@ export class Stage {
     if (shift) next = selection.includes(hit.id) ? selection.filter((id) => id !== hit.id) : [...selection, hit.id];
     else if (!selection.includes(hit.id)) next = [hit.id];
     ui.set({ selection: next });
-    return gestures.moveGesture(board, next, p, this.view.zoom);
+    const { visible } = this;
+    const still = board.all().filter((el) => canAttach(el) && !next.includes(el.id)).map(boundsOf);
+    return gestures.moveGesture(board, next, p, this.view.zoom, still.filter((box) => intersects(box, visible)));
   }
 
   private startText(p: Point) {
-    const { color } = this.ui.get();
-    const fontSize = 28;
+    const { color, size } = this.ui.get();
+    const fontSize = gestures.TEXT_SIZES[size];
     const id = this.board.add({ type: "text", x: p.x, y: p.y - fontSize * 0.6, color, fontSize });
     this.ui.set({ tool: "select", selection: [id], editing: id });
   }
 
   private onPointerMove = (event: PointerEvent) => {
     const at = this.position(event);
+    this.hoverPoint = event.pointerType === "mouse" ? at : null;
     if (this.pointers.has(event.pointerId)) this.pointers.set(event.pointerId, at);
     if (this.pinch) return this.movePinch();
     if (this.panFrom) {
       const { pointer, view } = this.panFrom;
       return this.setView({ ...view, x: view.x - (at.x - pointer.x) / view.zoom, y: view.y - (at.y - pointer.y) / view.zoom });
     }
-    this.publish(this.toBoard(at));
-    if (!this.gesture) return void (this.ui.get().tool === "select" && this.updateCursor(this.toBoard(at)));
+    this.presence.show({ cursor: rounded(this.toBoard(at)) });
+    if (!this.gesture) return this.hover(this.toBoard(at));
     // Collected here, applied once per frame: at most 60 document changes a second whatever the mouse's rate.
     const events = event.getCoalescedEvents?.() ?? [];
-    const points = (events.length > 0 ? events : [event]).map((each) => this.toBoard(this.position(each)));
-    this.waiting = { points: [...(this.waiting?.points ?? []), ...points], shift: event.shiftKey };
+    const points = (events.length > 0 ? events : [event]).map(this.pointAt);
+    const keys = { shift: event.shiftKey, free: event.ctrlKey || event.metaKey };
+    this.waiting = { points: [...(this.waiting?.points ?? []), ...points], keys };
     this.requestPaint();
+  };
+
+  /** What moving over the board shows before anything is pressed. */
+  private hover(p: Point) {
+    const { tool } = this.ui.get();
+    if (tool === "select") this.updateCursor(p);
+    const target = tool === "arrow" || tool === "line" ? attachEnd(this.board.all(), p, NOWHERE, 6 / this.view.zoom)?.id : undefined;
+    if (target !== this.hovered) this.requestPaint();
+    this.hovered = target;
+  }
+
+  private onPointerLeave = () => {
+    this.hoverPoint = null;
+    this.hovered = undefined;
+    this.presence.show({ cursor: null });
   };
 
   private onPointerUp = (event: PointerEvent) => {
@@ -294,13 +374,13 @@ export class Stage {
   private applyWaiting() {
     const { waiting } = this;
     this.waiting = null;
-    if (waiting) this.gesture?.move(waiting.points, waiting);
+    if (waiting) this.gesture?.move(waiting.points, waiting.keys);
   }
 
   private onDoubleClick = (event: MouseEvent) => {
     if (this.ui.get().tool !== "select") return;
-    const p = this.toBoard(this.position(event));
-    const el = this.elementAt(p, 4) ?? this.topmost((each) => hasLabel(each.type) && contains(boundsOf(each), p));
+    const p = this.pointAt(event);
+    const el = this.elementAt(p, 4) ?? this.topmost((each) => canAttach(each) && contains(boundsOf(each), p));
     this.board.checkpoint();
     if (!el) return this.startText(p);
     if (hasLabel(el.type)) this.ui.set({ selection: [el.id], editing: el.id });
@@ -308,14 +388,13 @@ export class Stage {
 
   private onWheel = (event: WheelEvent) => {
     event.preventDefault();
-    this.autoFit = false;
-    cancelAnimationFrame(this.animation);
     const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 20 : 1;
     const [dx, dy] = [event.deltaX * unit, event.deltaY * unit];
     if (event.ctrlKey || event.metaKey) {
       const factor = Math.exp(-Math.max(-60, Math.min(60, dy)) * 0.008);
       return this.zoomTo(this.view.zoom * factor, this.position(event));
     }
+    this.takeOver();
     this.setView({ ...this.view, x: this.view.x + dx / this.view.zoom, y: this.view.y + dy / this.view.zoom });
   };
 
@@ -334,7 +413,7 @@ export class Stage {
     if (!this.pinch || this.pointers.size < 2) return;
     const { distance, middle } = this.pinchNow();
     const { view } = this.pinch;
-    const zoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, (view.zoom * distance) / this.pinch.distance));
+    const zoom = clampZoom((view.zoom * distance) / this.pinch.distance);
     const fixed = { x: this.pinch.middle.x / view.zoom + view.x, y: this.pinch.middle.y / view.zoom + view.y };
     this.setView({ x: fixed.x - middle.x / zoom, y: fixed.y - middle.y / zoom, zoom });
   }
@@ -348,17 +427,17 @@ export class Stage {
   }
 
   private handleAt(p: Point) {
-    const selected = this.board.getMany(this.ui.get().selection);
+    const { selection } = this.ui.get();
+    const selected = this.board.getMany(selection);
     const near = (q: Point) => Math.hypot(p.x - q.x, p.y - q.y) * this.view.zoom <= HANDLE_REACH;
     const [only] = selected;
     if (selected.length === 1 && only && isLinear(only.type)) {
-      if (near({ x: only.x + only.w, y: only.y + only.h })) return { kind: "endpoint", el: only, end: "end" } as const;
-      if (near(only)) return { kind: "endpoint", el: only, end: "start" } as const;
+      if (near({ x: only.x + only.w, y: only.y + only.h })) return { kind: "endpoint", el: only, end: "to" } as const;
+      if (near(only)) return { kind: "endpoint", el: only, end: "from" } as const;
       return null;
     }
-    const box = this.board.boundsOf(this.ui.get().selection);
-    if (!box) return null;
-    const corner = corners(grow(box, SELECTION_GAP / this.view.zoom)).find(({ at }) => near(at));
+    const box = this.board.boundsOf(selection);
+    const corner = box && handlesOf(box, this.view.zoom).find(({ at }) => near(at));
     return corner ? ({ kind: "corner", box, corner: corner.name } as const) : null;
   }
 
@@ -377,26 +456,19 @@ export class Stage {
     this.canvas.style.cursor = cursor;
   }
 
-  // --- presence ----------------------------------------------------------------------------------------------------
+  // --- other people --------------------------------------------------------------------------------------------------
 
-  private lastPublished = 0;
-  private publishTimer: ReturnType<typeof setTimeout> | undefined;
-
-  private publish(cursor: Point | null) {
-    clearTimeout(this.publishTimer);
-    const send = () => {
-      this.lastPublished = performance.now();
-      this.awareness.setLocalStateField("cursor", cursor && { x: Math.round(cursor.x), y: Math.round(cursor.y) });
-    };
-    const wait = this.lastPublished + PRESENCE_INTERVAL_MS - performance.now();
-    if (wait <= 0) send();
-    else this.publishTimer = setTimeout(() => !this.cleanup.signal.aborted && send(), wait);
+  /** Somebody who is following has no view of their own: two people following each other would never come to rest. */
+  private showView() {
+    if (this.ui.get().following === null) this.presence.show({ view: rounded(this.visible) });
   }
 
   private onPresence = () => {
     this.peers = readPeers(this.awareness);
-    if (this.peers.some((peer) => peer.selection.length > 0) || this.hadPeerSelection) this.requestPaint();
-    this.hadPeerSelection = this.peers.some((peer) => peer.selection.length > 0);
+    this.chase();
+    const haveSelection = this.peers.some((peer) => peer.selection.length > 0);
+    if (haveSelection || this.hadPeerSelection) this.requestPaint();
+    this.hadPeerSelection = haveSelection;
   };
   private hadPeerSelection = false;
 
@@ -407,7 +479,8 @@ export class Stage {
     // Somebody else, or an undo, may have removed what is selected here.
     if (selection.some((id) => !this.board.get(id))) this.ui.set({ selection: selection.filter((id) => this.board.get(id)) });
     if (editing && !this.board.get(editing)) this.ui.set({ editing: null });
-    if (this.autoFit && this.board.all().length > 0) this.fit(false);
+    const area = this.autoFit && this.board.boundsOf();
+    if (area) this.setView(this.viewOn(area));
     this.requestPaint();
   };
 
@@ -417,7 +490,7 @@ export class Stage {
     const { selection } = this.ui.get();
     if (selection !== this.sentSelection) {
       this.sentSelection = selection;
-      this.awareness.setLocalStateField("selection", selection.slice(0, 500));
+      this.presence.show({ selection: selection.slice(0, 500) });
     }
     this.updateCursor();
     this.requestPaint();
@@ -426,10 +499,11 @@ export class Stage {
   private resize() {
     const ratio = devicePixelRatio || 1;
     const { clientWidth, clientHeight } = this.canvas;
-    const empty = this.canvas.width === 300 && this.view.x === 0;
+    const isFirst = this.canvas.width === 300 && this.view.x === 0;
     this.canvas.width = Math.round(clientWidth * ratio);
     this.canvas.height = Math.round(clientHeight * ratio);
-    if (empty) this.view = { x: -clientWidth / 2, y: -clientHeight / 2, zoom: 1 };
+    if (isFirst) this.view = { x: -clientWidth / 2, y: -clientHeight / 2, zoom: 1 };
+    this.showView();
     this.paint(); // now, not next frame: changing the size has just cleared the canvas
   }
 
@@ -445,85 +519,22 @@ export class Stage {
   };
 
   private paint() {
-    const { ctx, canvas, view } = this;
+    const { ctx, canvas, view, board } = this;
+    const { selection, editing } = this.ui.get();
     const ratio = canvas.width / Math.max(1, canvas.clientWidth);
     const palette = paletteFor(isDark());
+    const overlay = this.gesture?.overlay ?? { targets: this.hovered ? [this.hovered] : [] };
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.fillStyle = palette.board;
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    this.paintDots(palette, ratio);
+    paintDots(ctx, view, ratio, palette.dot);
 
     const scale = view.zoom * ratio;
     ctx.setTransform(scale, 0, 0, scale, -view.x * scale, -view.y * scale);
-    const visible = { x: view.x, y: view.y, w: canvas.clientWidth / view.zoom, h: canvas.clientHeight / view.zoom };
-    drawElements(ctx, this.board.all(), visible, palette, this.ui.get().editing);
-    this.paintSelections(palette);
+    drawElements(ctx, board.all(), this.visible, palette, { editing, faded: overlay.faded });
+    paintOverlay(ctx, { board, zoom: view.zoom, palette, peers: this.peers, selection, editing: editing !== null, overlay });
     this.painted.forEach((listener) => listener());
-  }
-
-  private paintDots(palette: Palette, ratio: number) {
-    const { ctx, canvas, view } = this;
-    let step = 24;
-    while (step * view.zoom < 16) step *= 2;
-    const gap = step * view.zoom * ratio;
-    const size = Math.max(1, Math.round(1.5 * ratio));
-    const offset = (at: number) => ((-at * view.zoom * ratio) % gap + gap) % gap;
-    ctx.fillStyle = palette.dot;
-    for (let y = offset(view.y); y < canvas.height; y += gap) {
-      for (let x = offset(view.x); x < canvas.width; x += gap) ctx.fillRect(Math.round(x), Math.round(y), size, size);
-    }
-  }
-
-  private paintSelections(palette: Palette) {
-    const { ctx, view, board, ui } = this;
-    const px = 1 / view.zoom;
-    const outline = (box: Rect, color: string, width: number, dash: number[] = []) => {
-      const { x, y, w, h } = grow(box, SELECTION_GAP * px);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width * px;
-      ctx.setLineDash(dash.map((length) => length * px));
-      ctx.strokeRect(x, y, w, h);
-      ctx.setLineDash([]);
-    };
-
-    for (const peer of this.peers) {
-      for (const el of board.getMany(peer.selection)) outline(boundsOf(el), peer.color, 2, [6, 4]);
-    }
-
-    const { selection, editing } = ui.get();
-    const selected = board.getMany(selection);
-    const box = board.boundsOf(selection);
-    if (box) {
-      if (selected.length > 1) selected.forEach((el) => outline(boundsOf(el), palette.accent, 1));
-      const [only] = selected;
-      const line = selected.length === 1 && only && isLinear(only.type) ? only : null;
-      if (!line) outline(box, palette.accent, 1.5);
-      const handles = line
-        ? [{ x: line.x, y: line.y }, { x: line.x + line.w, y: line.y + line.h }]
-        : corners(grow(box, SELECTION_GAP * px)).map(({ at }) => at);
-      ctx.fillStyle = palette.board;
-      ctx.strokeStyle = palette.accent;
-      ctx.lineWidth = 1.5 * px;
-      if (!editing) {
-        for (const { x, y } of handles) {
-          ctx.beginPath();
-          ctx.arc(x, y, 5 * px, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-        }
-      }
-    }
-
-    const marquee = this.gesture?.marquee;
-    if (marquee) {
-      ctx.strokeStyle = ctx.fillStyle = palette.accent;
-      ctx.globalAlpha = 0.1;
-      ctx.fillRect(marquee.x, marquee.y, marquee.w, marquee.h);
-      ctx.globalAlpha = 1;
-      ctx.lineWidth = px;
-      ctx.strokeRect(marquee.x, marquee.y, marquee.w, marquee.h);
-    }
-    this.publishSelectionBox(this.gesture || editing ? null : box);
+    this.publishSelectionBox(this.gesture || editing ? null : board.boundsOf(selection));
   }
 
   private publishSelectionBox(box: Rect | null) {
@@ -535,11 +546,7 @@ export class Stage {
   }
 }
 
-function corners({ x, y, w, h }: Rect): { name: Corner; at: Point }[] {
-  return [
-    { name: "nw", at: { x, y } },
-    { name: "ne", at: { x: x + w, y } },
-    { name: "sw", at: { x, y: y + h } },
-    { name: "se", at: { x: x + w, y: y + h } },
-  ];
+/** Whole units are precise enough to show others, and shorter to send. */
+function rounded<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).map(([key, number]) => [key, Math.round(number)])) as T;
 }

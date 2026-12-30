@@ -8,14 +8,21 @@ export type Fill = (typeof FILLS)[number];
 export const SIZES = [2, 4, 8] as const;
 export type Size = (typeof SIZES)[number];
 
-export const TYPES = ["pen", "rect", "ellipse", "diamond", "line", "arrow", "sticky", "text"] as const;
+export const TYPES = ["pen", "rect", "ellipse", "diamond", "line", "arrow", "sticky", "text", "image"] as const;
 export type ElementType = (typeof TYPES)[number];
+
+/** Where one end of an arrow is attached: a place inside another element, from 0 (left, top) to 1 (right, bottom). */
+export interface Anchor {
+  readonly id: string;
+  readonly x: number;
+  readonly y: number;
+}
 
 /**
  * Read-only picture of one element. A new object is made on every change, so identity can be used as a cache key.
  *
  * `w` and `h` are signed for lines and arrows (the vector from start to end), derived for pen and text,
- * and positive for everything else.
+ * and positive for everything else. The ends of an attached arrow are already where they belong.
  */
 export interface BoardElement {
   readonly id: string;
@@ -36,10 +43,18 @@ export interface BoardElement {
   /** Pen only: resizing changes these two numbers instead of rewriting every point. */
   readonly sx: number;
   readonly sy: number;
+  /** Lines and arrows only: what the two ends are attached to. */
+  readonly from: Anchor | null;
+  readonly to: Anchor | null;
+  /** Lines and arrows only: size of the text over their middle. */
+  readonly label: { readonly w: number; readonly h: number } | null;
+  /** Images only: a WebP, JPEG or PNG file. */
+  readonly image: Uint8Array | null;
 }
 
-export type ElementPatch = Partial<Pick<BoardElement, "x" | "y" | "w" | "h" | "z" | "color" | "fill" | "size" | "fontSize" | "sx" | "sy">>;
-export type NewElement = Pick<BoardElement, "type" | "x" | "y"> & ElementPatch & { text?: string; points?: readonly number[] };
+export type ElementPatch = Partial<Pick<BoardElement, "x" | "y" | "w" | "h" | "z" | "color" | "fill" | "size" | "fontSize" | "sx" | "sy" | "from" | "to">>;
+export type NewElement = Pick<BoardElement, "type" | "x" | "y"> &
+  ElementPatch & { text?: string; points?: readonly number[]; image?: Uint8Array | null };
 
 export interface Rect {
   x: number;
@@ -53,5 +68,6 @@ export interface Point {
   y: number;
 }
 
-export const hasLabel = (type: ElementType) => type !== "pen" && type !== "line" && type !== "arrow";
+export const hasLabel = (type: ElementType) => type !== "pen" && type !== "image";
+export const hasFill = (type: ElementType) => type === "rect" || type === "ellipse" || type === "diamond";
 export const isLinear = (type: ElementType) => type === "line" || type === "arrow";

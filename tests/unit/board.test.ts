@@ -2,25 +2,9 @@ import { describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { Board } from "../../src/board/board";
 import type { NewElement } from "../../src/board/types";
+import { pair, step } from "./helpers";
 
 const rect = (x = 0, y = 0): NewElement => ({ type: "rect", x, y, w: 100, h: 60, color: "ink" });
-
-function exchange(a: Board, b: Board) {
-  const forA = Y.encodeStateAsUpdate(b.doc, Y.encodeStateVector(a.doc));
-  Y.applyUpdate(b.doc, Y.encodeStateAsUpdate(a.doc, Y.encodeStateVector(b.doc)));
-  Y.applyUpdate(a.doc, forA);
-}
-
-function pair() {
-  const a = new Board(new Y.Doc());
-  const b = new Board(new Y.Doc());
-  return { a, b, sync: () => exchange(a, b) };
-}
-
-const step = <T>(board: Board, change: () => T): T => {
-  board.checkpoint();
-  return change();
-};
 
 describe("merging", () => {
   it("keeps both changes when two people edit different fields of one element", () => {
@@ -77,6 +61,17 @@ describe("merging", () => {
     expect(a.get(id)!.text).toBe("buy milk, eggs");
     expect(b.get(id)!.text).toBe("buy milk, eggs");
   });
+});
+
+it("shows the points a stroke has now, also when as many came as went", () => {
+  const { a, b, sync } = pair();
+  const id = step(a, () => a.add({ type: "pen", x: 0, y: 0, points: [0, 0] }));
+  step(a, () => a.appendPoints(id, [9, 9]));
+  sync();
+  a.undoManager.undo();
+  a.appendPoints(id, [5, 5]);
+  sync();
+  for (const board of [a, b]) expect(board.get(id)).toMatchObject({ points: [0, 0, 5, 5], w: 0.5 });
 });
 
 describe("undo", () => {
@@ -155,6 +150,20 @@ describe("restacking and copying", () => {
   });
 });
 
+describe("a board from a view link", () => {
+  it("shows every change and refuses to make any", () => {
+    const { a } = pair();
+    const viewer = new Board(new Y.Doc(), { readOnly: true });
+    const id = a.add(rect(1));
+    Y.applyUpdate(viewer.doc, Y.encodeStateAsUpdate(a.doc));
+    expect(viewer.get(id)).toEqual(a.get(id));
+    for (const change of [() => viewer.add(rect()), () => viewer.update(id, { x: 5 }), () => viewer.remove([id]), () => viewer.setTitle("mine")]) {
+      expect(change).toThrow("view link");
+    }
+    expect(viewer.all()).toEqual(a.all());
+  });
+});
+
 describe("damaged or hostile data", () => {
   it("skips broken elements and keeps working", () => {
     const { a, b, sync } = pair();
@@ -167,6 +176,9 @@ describe("damaged or hostile data", () => {
       { type: "virus", x: 0, y: 0, z: "a0" },
       { type: "rect", x: 0, y: 0, z: "../../" },
       { type: "pen", x: 0, y: 0, z: "a0", points: "none" },
+      { type: "image", x: 0, y: 0, z: "a0", w: 10, h: 10, image: "https://evil.example/track.png" },
+      { type: "image", x: 0, y: 0, z: "a0", w: 10, h: 10, image: new Uint8Array(2 * 1024 * 1024).fill(0xff) },
+      { type: "image", x: 0, y: 0, z: "a0", w: 10, h: 10, image: new TextEncoder().encode("<svg onload='alert(1)'>") },
     ];
     broken.forEach((fields, i) => elements.set(`bad${i}`, new Y.Map(Object.entries(fields))));
     elements.set("text", "not even a map");

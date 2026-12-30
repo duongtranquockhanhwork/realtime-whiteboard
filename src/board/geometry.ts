@@ -1,4 +1,4 @@
-import { isLinear, type BoardElement, type ElementPatch, type Point, type Rect } from "./types";
+import { isLinear, type BoardElement, type ElementPatch, type ElementType, type Point, type Rect } from "./types";
 
 export const POINT_SCALE = 10;
 const MIN_SIDE = 8;
@@ -27,7 +27,14 @@ export function boundsOf(el: BoardElement): Rect {
     const box = penBox(el.points);
     return { x: el.x + box.x * el.sx, y: el.y + box.y * el.sy, w: box.w * el.sx, h: box.h * el.sy };
   }
-  return normalize({ x: el.x, y: el.y, w: el.w, h: el.h });
+  const box = normalize({ x: el.x, y: el.y, w: el.w, h: el.h });
+  const label = lineLabelBox(el);
+  return label ? unionOf([box, label])! : box;
+}
+
+/** The text of a line or arrow sits over its middle. */
+export function lineLabelBox({ x, y, w, h, label }: BoardElement): Rect | null {
+  return label && { x: x + (w - label.w) / 2, y: y + (h - label.h) / 2, w: label.w, h: label.h };
 }
 
 export function normalize({ x, y, w, h }: Rect): Rect {
@@ -64,10 +71,13 @@ export function hits(el: BoardElement, p: Point, tolerance: number): boolean {
   switch (el.type) {
     case "sticky":
     case "text":
+    case "image":
       return true;
     case "line":
-    case "arrow":
-      return distanceToSegment(p, el, { x: el.x + el.w, y: el.y + el.h }) <= reach;
+    case "arrow": {
+      const label = lineLabelBox(el);
+      return (label && contains(label, p)) || distanceToSegment(p, el, { x: el.x + el.w, y: el.y + el.h }) <= reach;
+    }
     case "pen": {
       const at = (i: number): Point => ({
         x: el.x + (el.points[i]! / POINT_SCALE) * el.sx,
@@ -83,14 +93,15 @@ export function hits(el: BoardElement, p: Point, tolerance: number): boolean {
     case "diamond":
     case "ellipse": {
       const solid = el.fill !== "none" || el.text !== "";
-      return insideShape(el.type, grow(box, reach), p) && (solid || !insideShape(el.type, grow(box, -reach), p));
+      return insideOutline(el.type, grow(box, reach), p) && (solid || !insideOutline(el.type, grow(box, -reach), p));
     }
   }
 }
 
-function insideShape(type: "rect" | "diamond" | "ellipse", box: Rect, p: Point): boolean {
+/** Whether `p` is inside a shape of this type that fills `box`. Everything but ellipses and diamonds is its box. */
+export function insideOutline(type: ElementType, box: Rect, p: Point): boolean {
   if (box.w <= 0 || box.h <= 0) return false;
-  if (type === "rect") return contains(box, p);
+  if (type !== "diamond" && type !== "ellipse") return contains(box, p);
   const nx = Math.abs((p.x - box.x - box.w / 2) / (box.w / 2));
   const ny = Math.abs((p.y - box.y - box.h / 2) / (box.h / 2));
   return type === "diamond" ? nx + ny <= 1 : nx * nx + ny * ny <= 1;

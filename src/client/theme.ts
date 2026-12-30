@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { paletteFor } from "./stage/palette";
 
 type Theme = "light" | "dark";
 const KEY = "phan.theme";
@@ -12,6 +13,8 @@ function apply() {
   const stored = localStorage.getItem(KEY);
   const dark = stored ? stored === "dark" : system.matches;
   document.documentElement.dataset.theme = dark ? "dark" : "light";
+  // Phones paint the bar around the page in this colour.
+  document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')!.content = paletteFor(dark).board;
   listeners.forEach((listener) => listener());
 }
 apply(); // on import, before the first render, so the page never flashes in the wrong colours

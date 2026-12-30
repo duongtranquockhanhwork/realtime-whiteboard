@@ -1,7 +1,8 @@
 /** Paints elements. Knows nothing about tools, people or the network, so the screen and the PNG export share it. */
 import { getStroke } from "perfect-freehand";
-import { boundsOf, grow, intersects, POINT_SCALE } from "../../board/geometry";
-import type { BoardElement, Rect } from "../../board/types";
+import { boundsOf, grow, intersects, lineLabelBox, POINT_SCALE } from "../../board/geometry";
+import { isLinear, type BoardElement, type Rect } from "../../board/types";
+import { bitmapOf } from "./bitmaps";
 import type { Palette } from "./palette";
 import { BOARD_FONT, layoutLabel, LINE_HEIGHT } from "./text";
 
@@ -49,20 +50,29 @@ function drawLabel(ctx: CanvasRenderingContext2D, el: BoardElement, color: strin
   const { lines, fontSize, box } = layoutLabel(el);
   const lineHeight = fontSize * LINE_HEIGHT;
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(el.x, el.y, el.w, el.h);
-  ctx.clip();
+  if (!isLinear(el.type)) {
+    ctx.beginPath();
+    ctx.rect(el.x, el.y, el.w, el.h);
+    ctx.clip();
+  }
   ctx.fillStyle = color;
   ctx.font = `${fontSize}px ${BOARD_FONT}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   const top = el.y + box.y + Math.max(0, (box.h - lines.length * lineHeight) / 2);
-  lines.forEach((line, i) => ctx.fillText(line, el.x + el.w / 2, top + (i + 0.5) * lineHeight));
+  lines.forEach((line, i) => ctx.fillText(line, el.x + box.x + box.w / 2, top + (i + 0.5) * lineHeight));
   ctx.restore();
 }
 
-/** `editing` is the element whose text is currently shown by the text editor instead. */
-export function drawElement(ctx: CanvasRenderingContext2D, el: BoardElement, palette: Palette, editing = false) {
+/** Keeps a line from running through its own text, without painting over whatever lies underneath. */
+function leaveOut(ctx: CanvasRenderingContext2D, hole: Rect, from: Rect) {
+  const around = new Path2D();
+  for (const { x, y, w, h } of [grow(from, 100), hole]) around.rect(x, y, w, h);
+  ctx.clip(around, "evenodd");
+}
+
+/** `editing` means that the text is currently shown by the text editor instead. */
+function drawElement(ctx: CanvasRenderingContext2D, el: BoardElement, palette: Palette, editing = false) {
   const ink = palette.ink[el.color];
   ctx.lineWidth = el.size;
   ctx.lineCap = ctx.lineJoin = "round";
@@ -79,6 +89,9 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: BoardElement, pal
     case "arrow": {
       const endX = el.x + el.w;
       const endY = el.y + el.h;
+      const label = lineLabelBox(el);
+      ctx.save();
+      if (label) leaveOut(ctx, grow(label, 5), boundsOf(el));
       ctx.beginPath();
       ctx.moveTo(el.x, el.y);
       ctx.lineTo(endX, endY);
@@ -91,6 +104,20 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: BoardElement, pal
         }
       }
       ctx.stroke();
+      ctx.restore();
+      if (!editing) drawLabel(ctx, el, ink);
+      break;
+    }
+    case "image": {
+      const bitmap = bitmapOf(el.image!);
+      ctx.save();
+      ctx.imageSmoothingQuality = "high";
+      if (bitmap) ctx.drawImage(bitmap, el.x, el.y, el.w, el.h);
+      else {
+        ctx.globalAlpha *= 0.12;
+        ctx.fillRect(el.x, el.y, el.w, el.h);
+      }
+      ctx.restore();
       break;
     }
     case "sticky":
@@ -113,9 +140,10 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: BoardElement, pal
     default: {
       const path = shapePath(el);
       if (el.fill !== "none") {
-        ctx.globalAlpha = el.fill === "tint" ? 0.17 : 1;
+        ctx.save();
+        if (el.fill === "tint") ctx.globalAlpha *= 0.17;
         ctx.fill(path);
-        ctx.globalAlpha = 1;
+        ctx.restore();
       }
       ctx.stroke(path);
       if (!editing) drawLabel(ctx, el, el.fill === "solid" ? palette.board : ink);
@@ -123,24 +151,40 @@ export function drawElement(ctx: CanvasRenderingContext2D, el: BoardElement, pal
   }
 }
 
+interface DrawOptions {
+  editing?: string | null;
+  /** Elements under the eraser. */
+  faded?: ReadonlySet<string>;
+}
+
 export function drawElements(
   ctx: CanvasRenderingContext2D,
   elements: readonly BoardElement[],
   visible: Rect,
   palette: Palette,
-  editingId?: string | null,
+  { editing, faded }: DrawOptions = {},
 ) {
   for (const el of elements) {
-    if (intersects(grow(boundsOf(el), el.size * 2 + 14), visible)) drawElement(ctx, el, palette, el.id === editingId);
+    if (!intersects(grow(boundsOf(el), el.size * 2 + 14), visible)) continue;
+    ctx.globalAlpha = faded?.has(el.id) ? 0.25 : 1;
+    drawElement(ctx, el, palette, el.id === editing);
   }
+  ctx.globalAlpha = 1;
 }
 
 const MAX_SIDE = 8192; // browsers refuse much larger canvases
 
-/** Draws `elements`, and nothing else on the board, into a new canvas. */
-export function renderToCanvas(elements: readonly BoardElement[], area: Rect, palette: Palette, padding: number, background: boolean) {
+/** Draws `elements`, and nothing else on the board, into a new canvas: `width` pixels wide, or else twice the board's units. */
+export function renderToCanvas(
+  elements: readonly BoardElement[],
+  area: Rect,
+  palette: Palette,
+  padding: number,
+  background: boolean,
+  width?: number,
+) {
   const frame = grow(area, padding);
-  const scale = Math.min(2, MAX_SIDE / Math.max(frame.w, frame.h));
+  const scale = Math.min(width ? width / frame.w : 2, MAX_SIDE / Math.max(frame.w, frame.h));
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.ceil(frame.w * scale));
   canvas.height = Math.max(1, Math.ceil(frame.h * scale));

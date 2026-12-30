@@ -1,15 +1,20 @@
 import { join } from "node:path";
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from "y-protocols/awareness";
 import * as Y from "yjs";
-import { awarenessClients, encodeMessage, Kind } from "../shared/protocol";
+import { split } from "../shared/parts";
+import { awarenessClients, encodeMessage, Kind, type Message } from "../shared/protocol";
 import { UpdateLog } from "./updateLog";
 
 export interface Peer {
-  send(data: Uint8Array): void;
+  /** All frames of one message. */
+  send(frames: readonly Uint8Array[]): void;
 }
+
+export const framesOf = (message: Message) => split(encodeMessage(message));
 
 const COMPACT_AFTER_RECORDS = 2_000;
 const COMPACT_SLACK_BYTES = 1024 * 1024;
+const MAX_AWARENESS_BYTES = 64 * 1024;
 
 /** One board: the merged document, who is connected, and the log that makes it durable. */
 export class Room {
@@ -21,13 +26,11 @@ export class Room {
 
   private constructor(
     private readonly log: UpdateLog,
-    private readonly maxBytes: number,
+    readonly maxBytes: number,
   ) {}
 
   static async load(directory: string, id: string, maxBytes: number): Promise<Room> {
-    // Two ids can differ only by case, and Windows and macOS file names ignore case: encode the case.
-    const fileName = id.replace(/[A-Z]/g, (letter) => `~${letter.toLowerCase()}`);
-    const { log, updates } = await UpdateLog.open(join(directory, `${fileName}.ylog`));
+    const { log, updates } = await UpdateLog.open(join(directory, `${id}.ylog`));
     const room = new Room(log, maxBytes);
     room.awareness.setLocalState(null); // the server is not a participant
     room.doc.transact(() => updates.forEach((update) => Y.applyUpdate(room.doc, update)));
@@ -44,12 +47,12 @@ export class Room {
     return this.log.byteLength > this.maxBytes;
   }
 
-  join(peer: Peer) {
+  join(peer: Peer, canEdit: boolean) {
     this.peers.set(peer, null);
-    peer.send(encodeMessage({ kind: Kind.SyncRequest, body: Y.encodeStateVector(this.doc) }));
+    if (canEdit) peer.send(framesOf({ kind: Kind.SyncRequest, body: Y.encodeStateVector(this.doc) }));
     const present = [...this.awareness.getStates().keys()];
     if (present.length > 0) {
-      peer.send(encodeMessage({ kind: Kind.Awareness, body: encodeAwarenessUpdate(this.awareness, present) }));
+      peer.send(framesOf({ kind: Kind.Awareness, body: encodeAwarenessUpdate(this.awareness, present) }));
     }
   }
 
@@ -67,11 +70,21 @@ export class Room {
     return Y.encodeStateAsUpdate(this.doc, stateVector);
   }
 
-  applyUpdate(update: Uint8Array, from: Peer) {
+  /**
+   * Returns false if the update builds on something this room has never seen. Yjs would keep such a change in memory
+   * in case the rest arrives later. After the handshake nothing can be missing, so it is dropped instead: otherwise
+   * anybody could fill the server's memory with changes that the size limit never sees.
+   */
+  applyUpdate(update: Uint8Array, from: Peer): boolean {
     Y.applyUpdate(this.doc, update, from);
+    const { store } = this.doc;
+    if (!store.pendingStructs && !store.pendingDs) return true;
+    store.pendingStructs = store.pendingDs = null;
+    return false;
   }
 
   applyAwareness(body: Uint8Array, from: Peer) {
+    if (body.length > MAX_AWARENESS_BYTES) throw new Error("Awareness update too big");
     const claimed = awarenessClients(body);
     const bound = this.peers.get(from) ?? claimed[0];
     if (bound === undefined) return;
@@ -95,20 +108,23 @@ export class Room {
 
   private onUpdate = (update: Uint8Array, origin: unknown) => {
     this.log.append(update);
-    this.broadcast(encodeMessage({ kind: Kind.Update, body: update }), origin);
+    this.broadcast({ kind: Kind.Update, body: update }, origin);
     // Rewriting only after the log has doubled keeps the total cost of compaction linear in what was written.
+    // Close to the limit it happens sooner: a board must not count as full because of what was deleted from it.
     const { recordCount, byteLength, snapshotBytes } = this.log;
-    const worthIt = recordCount > COMPACT_AFTER_RECORDS || byteLength > 2 * snapshotBytes + COMPACT_SLACK_BYTES;
+    const allowed = COMPACT_SLACK_BYTES + (byteLength > 0.75 * this.maxBytes ? 0 : snapshotBytes);
+    const worthIt = recordCount > COMPACT_AFTER_RECORDS || byteLength - snapshotBytes > allowed;
     if (worthIt && !this.compacting) void this.compact();
   };
 
   private onAwareness = ({ added, updated, removed }: Record<"added" | "updated" | "removed", number[]>, origin: unknown) => {
     const changed = [...added, ...updated, ...removed];
-    this.broadcast(encodeMessage({ kind: Kind.Awareness, body: encodeAwarenessUpdate(this.awareness, changed) }), origin);
+    this.broadcast({ kind: Kind.Awareness, body: encodeAwarenessUpdate(this.awareness, changed) }, origin);
   };
 
-  private broadcast(data: Uint8Array, except: unknown) {
-    for (const peer of this.peers.keys()) if (peer !== except) peer.send(data);
+  private broadcast(message: Message, except: unknown) {
+    const frames = framesOf(message);
+    for (const peer of this.peers.keys()) if (peer !== except) peer.send(frames);
   }
 
   private async compact() {

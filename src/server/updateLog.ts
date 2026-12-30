@@ -44,6 +44,7 @@ function parse(file: Buffer): { updates: Uint8Array[]; validBytes: number } {
 
 export class UpdateLog {
   private pending: Uint8Array[] = [];
+  private pendingBytes = 0;
   private timer: NodeJS.Timeout | undefined;
   private chain: Promise<void> = Promise.resolve();
   private handle: FileHandle | undefined;
@@ -67,8 +68,9 @@ export class UpdateLog {
     return { log: new UpdateLog(path, validBytes, updates.length, updates[0]?.length ?? 0), updates };
   }
 
+  /** Includes what is still waiting to be written, so that a burst cannot slip past a size limit. */
   get byteLength() {
-    return this.size;
+    return this.size + this.pendingBytes;
   }
 
   get recordCount() {
@@ -77,6 +79,7 @@ export class UpdateLog {
 
   append(update: Uint8Array) {
     this.pending.push(update);
+    this.pendingBytes += update.length;
     this.timer ??= setTimeout(() => {
       this.flush().catch((error) => console.error(`${this.path}: write failed, will retry`, error));
     }, FLUSH_DELAY_MS);
@@ -145,6 +148,7 @@ export class UpdateLog {
       await this.handle.datasync();
       this.size += data.length;
       this.records += batch.length;
+      for (const { length } of batch) this.pendingBytes -= length;
     } catch (error) {
       this.pending = [...batch, ...this.pending];
       throw error;

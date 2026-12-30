@@ -1,8 +1,10 @@
 import { generateKeyBetween, generateNKeysBetween } from "fractional-indexing";
 import * as Y from "yjs";
+import { randomId } from "../shared/roomId";
+import { canAttach, connect } from "./connect";
 import { boundsOf, unionOf } from "./geometry";
 import { fromShared, quantize, toShared, type MeasureText, type SharedElement } from "./schema";
-import type { BoardElement, ElementPatch, NewElement } from "./types";
+import { isLinear, type Anchor, type BoardElement, type ElementPatch, type NewElement } from "./types";
 
 const roughMeasure: MeasureText = (text, fontSize) => {
   const lines = text.split("\n");
@@ -11,7 +13,12 @@ const roughMeasure: MeasureText = (text, fontSize) => {
 
 export interface BoardOptions {
   measureText?: MeasureText;
+  /** For view links. Every write throws, so a forgotten check in the interface cannot make the copies drift apart. */
+  readOnly?: boolean;
 }
+
+/** Bottom to top. Equal order keys (two people adding at the same moment) fall back to the id, so all agree. */
+export const byOrder = (a: BoardElement, b: BoardElement) => (a.z === b.z ? (a.id < b.id ? -1 : 1) : a.z < b.z ? -1 : 1);
 
 /**
  * The whiteboard's API over the shared document. All writes go through here.
@@ -24,8 +31,11 @@ export class Board {
   private readonly elements: Y.Map<SharedElement>;
   private readonly meta: Y.Map<unknown>;
   private readonly copies = new Map<string, BoardElement>();
+  /** Arrows with an attached end: they change when what they are attached to does. */
+  private readonly attached = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private readonly measureText: MeasureText;
+  readonly readOnly: boolean;
   private sorted: BoardElement[] | null = null;
   /** Marks a change as made by this user on this device. Undo looks only at these. */
   private readonly local = Symbol("local edit");
@@ -35,6 +45,7 @@ export class Board {
     options: BoardOptions = {},
   ) {
     this.measureText = options.measureText ?? roughMeasure;
+    this.readOnly = options.readOnly ?? false;
     this.elements = doc.getMap("elements");
     this.meta = doc.getMap("meta");
     this.undoManager = new Y.UndoManager(this.elements, {
@@ -49,11 +60,9 @@ export class Board {
 
   // --- reading ---------------------------------------------------------------------------------------------------
 
-  /** Bottom to top. Equal order keys (two people adding at the same moment) fall back to the id, so all agree. */
+  /** Bottom to top. */
   all(): readonly BoardElement[] {
-    return (this.sorted ??= [...this.copies.values()].sort((a, b) =>
-      a.z === b.z ? (a.id < b.id ? -1 : 1) : a.z < b.z ? -1 : 1,
-    ));
+    return (this.sorted ??= [...this.copies.values()].sort(byOrder));
   }
 
   get(id: string) {
@@ -91,6 +100,7 @@ export class Board {
   }
 
   transact<T>(change: () => T): T {
+    if (this.readOnly) throw new Error("This board was opened from a view link");
     return this.doc.transact(change, this.local);
   }
 
@@ -103,15 +113,10 @@ export class Board {
   }
 
   /** Adds elements on top, the last one topmost. */
-  addAll(elements: readonly NewElement[]): string[] {
+  addAll(elements: readonly NewElement[], ids = elements.map(() => randomId(12))): string[] {
     const keys = this.keysAtEnd("top", elements.length);
-    return this.transact(() =>
-      elements.map((element, i) => {
-        const id = crypto.randomUUID().slice(0, 13);
-        this.elements.set(id, toShared(quantizePatch(element), keys[i]!));
-        return id;
-      }),
-    );
+    this.transact(() => elements.forEach((element, i) => this.elements.set(ids[i]!, toShared(quantizePatch(element), keys[i]!))));
+    return ids;
   }
 
   /** Writes only the fields that differ, so that untouched fields cannot overwrite somebody else's change. */
@@ -120,7 +125,7 @@ export class Board {
     if (!shared) return; // deleted by somebody else in the middle of our gesture
     this.transact(() => {
       for (const [key, value] of Object.entries(quantizePatch(patch))) {
-        if (shared.get(key) !== value) shared.set(key, value);
+        if (!isSame(shared.get(key), value)) shared.set(key, value);
       }
     });
   }
@@ -130,24 +135,62 @@ export class Board {
     this.transact(() => elements.forEach((element) => this.update(element.id, patch(element))));
   }
 
+  /**
+   * Puts elements `dx, dy` away from where `originals` were. An arrow that moves together with something it is
+   * attached to stays attached. One that is dragged away on its own lets go.
+   */
+  move(originals: readonly BoardElement[], dx: number, dy: number) {
+    const moving = new Set(originals.map((el) => el.id));
+    const comesAlong = (end: Anchor | null) => end !== null && moving.has(end.id);
+    this.transact(() => {
+      for (const { id, type, x, y, w, h, from, to } of originals) {
+        const place = { x: x + dx, y: y + dy };
+        const stays = comesAlong(from) || comesAlong(to) || (dx === 0 && dy === 0);
+        this.update(id, isLinear(type) ? { ...place, w, h, from: stays ? from : null, to: stays ? to : null } : place);
+      }
+    });
+  }
+
   appendPoints(id: string, points: number[]) {
     const shared = this.elements.get(id)?.get("points");
     if (shared instanceof Y.Array && points.length > 0) this.transact(() => shared.push(points));
   }
 
+  /** Arrows that pointed at something removed stay where they are. */
   remove(ids: Iterable<string>) {
-    const present = [...ids].filter((id) => this.elements.has(id));
-    if (present.length > 0) this.transact(() => present.forEach((id) => this.elements.delete(id)));
+    const gone = new Set([...ids].filter((id) => this.elements.has(id)));
+    if (gone.size === 0) return;
+    this.transact(() => {
+      for (const { id, x, y, w, h, from, to } of this.getMany(this.attached)) {
+        const isCut = (end: Anchor | null) => end !== null && gone.has(end.id);
+        if (gone.has(id) || !(isCut(from) || isCut(to))) continue;
+        this.update(id, { x, y, w, h, from: isCut(from) ? null : from, to: isCut(to) ? null : to });
+      }
+      gone.forEach((id) => this.elements.delete(id));
+    });
   }
 
-  /** Copies keep their relative order and land on top. */
+  /** Copies keep their relative order and land on top. Arrows between them join the copies, not the originals. */
   duplicate(sources: readonly BoardElement[], dx: number, dy: number): string[] {
-    const ordered = [...sources].sort((a, b) => (a.z < b.z ? -1 : 1));
-    return this.addAll(ordered.map(({ id: _id, z: _z, ...rest }) => ({ ...rest, x: rest.x + dx, y: rest.y + dy })));
+    const ordered = [...sources].sort(byOrder);
+    const ids = ordered.map(() => randomId(12));
+    const newIds = new Map(ordered.map(({ id }, i) => [id, ids[i]!]));
+    const follow = (end: Anchor | null) => {
+      const id = end && newIds.get(end.id);
+      return id ? { ...end, id } : null;
+    };
+    const copies = ordered.map(({ id: _id, z: _z, label: _label, ...rest }) => ({
+      ...rest,
+      x: rest.x + dx,
+      y: rest.y + dy,
+      from: follow(rest.from),
+      to: follow(rest.to),
+    }));
+    return this.addAll(copies, ids);
   }
 
   restack(ids: Iterable<string>, end: "top" | "bottom") {
-    const chosen = this.getMany(ids).sort((a, b) => (a.z < b.z ? -1 : 1));
+    const chosen = this.getMany(ids).sort(byOrder);
     const keys = this.keysAtEnd(end, chosen.length);
     this.transact(() => chosen.forEach(({ id }, i) => this.update(id, { z: keys[i]! })));
   }
@@ -189,11 +232,20 @@ export class Board {
   };
 
   private refresh(ids: Iterable<string>) {
-    for (const id of ids) {
+    const stale = new Set(ids);
+    for (const { id, from, to } of this.getMany(this.attached)) {
+      if ((from && stale.has(from.id)) || (to && stale.has(to.id))) stale.add(id);
+    }
+    for (const id of stale) {
       const copy = fromShared(id, this.elements.get(id), this.measureText, this.copies.get(id));
       if (copy) this.copies.set(id, copy);
       else this.copies.delete(id);
+      if (copy?.from || copy?.to) this.attached.add(id);
+      else this.attached.delete(id);
     }
+    // Only now is everything an arrow may be attached to up to date.
+    const find = (id: string) => this.getMany([id]).find(canAttach);
+    for (const id of stale) if (this.attached.has(id)) this.copies.set(id, connect(this.copies.get(id)!, find));
     this.sorted = null;
   }
 
@@ -208,6 +260,10 @@ function isOrderKey(key: string) {
     return false; // a hostile or damaged key must not break adding elements for everybody
   }
 }
+
+/** Anchors are small objects; everything else an element stores is a plain value. */
+const isSame = (a: unknown, b: unknown) =>
+  a === b || (typeof b === "object" && JSON.stringify(a ?? null) === JSON.stringify(b ?? null));
 
 const COORDINATES: readonly string[] = ["x", "y", "w", "h", "fontSize"] satisfies (keyof ElementPatch)[];
 
